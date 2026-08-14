@@ -180,21 +180,50 @@ jobs:
           fi
           "$WINDEPLOYQT" --release --no-translations dist/aqemu.exe
 
-          # Pick up non-Qt MinGW dependencies (LibVNC, SPICE, GLib, GCC runtime,
-          # and QEMU dependencies when the optional full bundle is enabled).
-          : > ntldd.txt
-          while IFS= read -r -d '' f; do
-            ntldd -R "$f" >> ntldd.txt 2>&1 || true
-          done < <(find dist -maxdepth 1 -type f \( -name '*.exe' -o -name '*.dll' \) -print0)
+          # Pick up every recursively resolved UCRT64 dependency (LibVNC, Qt's
+          # non-Qt helpers, SPICE/GLib, GCC runtime, and optional bundled QEMU).
+          # setup-msys2 installs under a runner-specific directory, so derive the
+          # real Windows prefix instead of assuming C:\msys64.
+          UCRT_BIN=/ucrt64/bin
+          UCRT_BIN_WIN="$(cygpath -w "$UCRT_BIN")"
+          echo "UCRT64 runtime directory: $UCRT_BIN_WIN"
 
-          grep -oE 'C:\\msys64\\(ucrt64|mingw64)\\bin\\[^ ]+\.dll' ntldd.txt | sort -u > dependency-dlls.txt || true
-          while IFS= read -r dep; do
-            [[ -z "$dep" ]] && continue
-            src="$(cygpath -u "$dep")"
-            if [[ -f "$src" ]]; then
-              cp -f "$src" dist/
+          for pass in 1 2; do
+            : > ntldd.txt
+            while IFS= read -r -d '' f; do
+              ntldd -R "$f" >> ntldd.txt 2>&1 || true
+            done < <(find dist -maxdepth 1 -type f \( -name '*.exe' -o -name '*.dll' \) -print0)
+
+            sed -nE 's/^[[:space:]]*[^[:space:]]+[[:space:]]+=>[[:space:]]+(.+\.dll)[[:space:]]+\(0x[[:xdigit:]]+\).*$/\1/p' ntldd.txt \
+              | sort -u > dependency-dlls.txt || true
+
+            copied=0
+            while IFS= read -r dep; do
+              [[ -z "$dep" ]] && continue
+              if [[ "${dep,,}" == "${UCRT_BIN_WIN,,}"\\* ]]; then
+                src="$(cygpath -u "$dep")"
+                if [[ -f "$src" ]]; then
+                  cp -f "$src" dist/
+                  copied=$((copied + 1))
+                fi
+              fi
+            done < dependency-dlls.txt
+            echo "Dependency pass $pass copied $copied UCRT64 DLL(s)"
+          done
+
+          # Guard the runtime DLLs that exposed the broken collector in run #4.
+          required_runtime=(
+            libstdc++-6.dll
+            libvncclient.dll
+            libdouble-conversion.dll
+            libharfbuzz-0.dll
+          )
+          for dll in "${required_runtime[@]}"; do
+            if [[ ! -f "dist/$dll" ]]; then
+              echo "Portable package is missing required runtime: $dll" >&2
+              exit 1
             fi
-          done < dependency-dlls.txt
+          done
 
           cp -f LICENSE COPYING NOTICE README.md dist/ 2>/dev/null || true
 
