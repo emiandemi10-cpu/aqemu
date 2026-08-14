@@ -1,0 +1,225 @@
+name: Build AQEMU for Windows
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_qemu:
+        description: "Also compile and bundle the pinned QEMU submodule (much slower)"
+        required: false
+        default: false
+        type: boolean
+  push:
+    branches:
+      - master
+    paths:
+      - ".github/workflows/windows-build.yml"
+      - "CMakeLists.txt"
+      - "src/**"
+      - "resources/**"
+      - "scripts/**"
+      - "docs/qemu_machine_catalog.json"
+      - "qemu_probe_full_v3/**"
+      - "extras/**"
+      - ".gitmodules"
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows x64 (MinGW UCRT64 / Qt 5)
+    runs-on: windows-2022
+    timeout-minutes: 360
+    env:
+      BUNDLE_QEMU: ${{ github.event_name == 'workflow_dispatch' && inputs.bundle_qemu || false }}
+
+    steps:
+      - name: Check out AQEMU
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - name: Set up MSYS2 UCRT64 toolchain
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            git
+            python
+            diffutils
+            mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-qt5-base
+            mingw-w64-ucrt-x86_64-qt5-tools
+            mingw-w64-ucrt-x86_64-libvncserver
+            mingw-w64-ucrt-x86_64-spice-gtk
+            mingw-w64-ucrt-x86_64-ntldd
+
+      - name: Optionally build pinned QEMU from source
+        if: env.BUNDLE_QEMU == 'true'
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+
+          pacman -S --needed --noconfirm \
+            mingw-w64-ucrt-x86_64-python \
+            mingw-w64-ucrt-x86_64-meson \
+            mingw-w64-ucrt-x86_64-glib2 \
+            mingw-w64-ucrt-x86_64-pixman \
+            mingw-w64-ucrt-x86_64-spice \
+            mingw-w64-ucrt-x86_64-libslirp \
+            mingw-w64-ucrt-x86_64-curl \
+            mingw-w64-ucrt-x86_64-libusb \
+            mingw-w64-ucrt-x86_64-usbredir \
+            mingw-w64-ucrt-x86_64-gnutls \
+            mingw-w64-ucrt-x86_64-zstd \
+            mingw-w64-ucrt-x86_64-dtc
+
+          git submodule update --init --depth 1 third_party/qemu
+
+          export PKG_CONFIG="C:/msys64/ucrt64/bin/pkg-config.exe"
+          export PKG_CONFIG_PATH="C:/msys64/ucrt64/lib/pkgconfig"
+          unset PKG_CONFIG_LIBDIR || true
+
+          source scripts/qemu_feature_flags.sh
+          source scripts/qemu_softmmu_targets.sh
+          aqemu_qemu_feature_flags
+
+          QEMU_SRC="$(pwd)/third_party/qemu"
+          QEMU_PREFIX="$(pwd)/third_party/qemu-install"
+          QEMU_BUILD="$(pwd)/third_party/qemu-build-win-ci"
+          TARGETS="$(qemu_softmmu_target_list "$QEMU_SRC")"
+
+          rm -rf "$QEMU_BUILD" "$QEMU_PREFIX"
+          mkdir -p "$QEMU_BUILD" "$QEMU_PREFIX"
+          cd "$QEMU_BUILD"
+
+          "$QEMU_SRC/configure" \
+            --prefix="$QEMU_PREFIX" \
+            --cc=gcc \
+            --cxx=g++ \
+            --target-list="$TARGETS" \
+            "${AQEMU_QEMU_EXTRA_CONFIGURE[@]}"
+
+          ninja -j"$(nproc 2>/dev/null || echo 2)"
+          ninja install
+          aqemu_qemu_verify_install "$QEMU_PREFIX"
+
+      - name: Configure AQEMU
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+
+          export PKG_CONFIG="C:/msys64/ucrt64/bin/pkg-config.exe"
+          export PKG_CONFIG_PATH="C:/msys64/ucrt64/lib/pkgconfig"
+          unset PKG_CONFIG_LIBDIR || true
+
+          args=(
+            -S .
+            -B build_win
+            -G Ninja
+            -DCMAKE_BUILD_TYPE=Release
+            -DCMAKE_PREFIX_PATH=C:/msys64/ucrt64
+            -DAQEMU_WITH_SPICE_GTK=ON
+            -DINSTALL_MAN=OFF
+          )
+
+          if [[ "$BUNDLE_QEMU" == "true" ]]; then
+            args+=(
+              -DAQEMU_BUNDLE_QEMU=ON
+              "-DAQEMU_QEMU_PREFIX=$(pwd)/third_party/qemu-install"
+            )
+          fi
+
+          cmake "${args[@]}"
+
+      - name: Build AQEMU
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          cmake --build build_win --parallel "$(nproc 2>/dev/null || echo 2)"
+          test -f build_win/aqemu.exe
+          file build_win/aqemu.exe
+
+      - name: Stage portable Windows package
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+
+          rm -rf dist install_win
+          mkdir -p dist install_win
+
+          cmake --install build_win --prefix "$(pwd)/install_win"
+
+          # Portable layout: executable and QEMU tools live at the package root.
+          cp -f build_win/aqemu.exe dist/
+          if [[ -d install_win/share ]]; then
+            cp -a install_win/share dist/
+          fi
+
+          # CMake post-build copies portable-only data and, when requested,
+          # the QEMU executables/firmware next to aqemu.exe.
+          find build_win -maxdepth 1 -type f \( -name '*.exe' -o -name '*.dll' -o -name '*.json' -o -name '*.efi' -o -name '*.rom' \) -exec cp -f {} dist/ \;
+          for d in extras qemu_probe_full_v3 share; do
+            if [[ -d "build_win/$d" ]]; then
+              mkdir -p "dist/$d"
+              cp -a "build_win/$d/." "dist/$d/"
+            fi
+          done
+
+          # Deploy Qt plugins/DLLs.
+          WINDEPLOYQT="$(command -v windeployqt || command -v windeployqt-qt5 || true)"
+          if [[ -z "$WINDEPLOYQT" ]]; then
+            echo "windeployqt was not found" >&2
+            exit 1
+          fi
+          "$WINDEPLOYQT" --release --no-translations dist/aqemu.exe
+
+          # Pick up non-Qt MinGW dependencies (LibVNC, SPICE, GLib, GCC runtime,
+          # and QEMU dependencies when the optional full bundle is enabled).
+          : > ntldd.txt
+          while IFS= read -r -d '' f; do
+            ntldd -R "$f" >> ntldd.txt 2>&1 || true
+          done < <(find dist -maxdepth 1 -type f \( -name '*.exe' -o -name '*.dll' \) -print0)
+
+          grep -oE 'C:\\msys64\\(ucrt64|mingw64)\\bin\\[^ ]+\.dll' ntldd.txt | sort -u > dependency-dlls.txt || true
+          while IFS= read -r dep; do
+            [[ -z "$dep" ]] && continue
+            src="$(cygpath -u "$dep")"
+            if [[ -f "$src" ]]; then
+              cp -f "$src" dist/
+            fi
+          done < dependency-dlls.txt
+
+          cp -f LICENSE COPYING NOTICE README.md dist/ 2>/dev/null || true
+
+          cat > dist/BUILD_INFO.txt <<EOF
+          AQEMU Windows build
+          Source repository: ${GITHUB_REPOSITORY}
+          Source commit: ${GITHUB_SHA}
+          Bundled QEMU built from source: ${BUNDLE_QEMU}
+          Toolchain: MSYS2 UCRT64 / MinGW / Qt 5
+          EOF
+
+          echo "Staged files:"
+          find dist -maxdepth 2 -type f | sort
+
+      - name: Create ZIP
+        shell: pwsh
+        run: |
+          if (Test-Path "AQEMU-Windows-x64.zip") {
+            Remove-Item "AQEMU-Windows-x64.zip" -Force
+          }
+          Compress-Archive -Path "dist\*" -DestinationPath "AQEMU-Windows-x64.zip" -CompressionLevel Optimal
+          Get-Item "AQEMU-Windows-x64.zip" | Format-List Name,Length
+
+      - name: Upload Windows build
+        uses: actions/upload-artifact@v4
+        with:
+          name: AQEMU-Windows-x64-${{ github.run_number }}
+          path: AQEMU-Windows-x64.zip
+          if-no-files-found: error
+          retention-days: 14
