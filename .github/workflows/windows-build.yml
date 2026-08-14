@@ -56,6 +56,7 @@ jobs:
             mingw-w64-ucrt-x86_64-qt5-tools
             mingw-w64-ucrt-x86_64-libvncserver
             mingw-w64-ucrt-x86_64-spice-gtk
+            mingw-w64-ucrt-x86_64-gobject-introspection
             mingw-w64-ucrt-x86_64-ntldd
 
       - name: Optionally build pinned QEMU from source
