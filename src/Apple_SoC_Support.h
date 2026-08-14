@@ -16,6 +16,16 @@ bool AQ_Is_Apple_SoC_VM( const Virtual_Machine *vm );
 QString AQ_Apple_SoC_Suggested_Append();
 
 /**
+ * Compatibility shim for an obsolete VM.cpp call. Keep this empty so a stale
+ * caller never injects the wizard-only suggested kernel command line at launch.
+ * The call site can be removed once VM.cpp is rewritten as clean UTF-8.
+ */
+inline QString AQ_Apple_SoC_Default_Append()
+{
+    return QString();
+}
+
+/**
  * Per-VM directory for Inferno raw images (sep_nvram, root, …).
  * Never the shared VM_Directory root — that would collide across guests.
  */
